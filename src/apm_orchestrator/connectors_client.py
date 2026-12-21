@@ -25,6 +25,30 @@ class ConnectorError(RuntimeError):
     """Raised when apm_connectors returns a non-2xx response."""
 
 
+def describe_unexecuted_write(step: str | None, final_result: dict[str, Any] | None) -> str:
+    """One line for a case summary when a proposed write didn't run.
+
+    `final_result` is apm_connectors' outcome for the action (the
+    decision's `final_result`, also what GET /processes/{id}/status
+    returns as `result`). Three different things arrive as
+    `executed: false`, and a case summary must not blame the human
+    approver for the two that weren't a rejection: the connector
+    failing when it ran (`reason: "failed"`), and the connector
+    declining to run an approved write (no reason; e.g. Gmail refusing
+    an example.com recipient). A missing result reads as a rejection,
+    the only meaning it had before apm_connectors recorded failures.
+    """
+    result = final_result or {}
+    reason = result.get("reason")
+    if reason == "failed":
+        detail = result.get("error") or "no error message"
+        return f"Stopped: the {step} step was approved but failed when it ran ({detail})."
+    if reason == "rejected" or not result:
+        return f"Stopped: the {step} step was rejected."
+    detail = result.get("description") or "no reason given"
+    return f"Stopped: the {step} step was approved but not carried out ({detail})."
+
+
 class ConnectorsClient:
     def __init__(
         self,
@@ -325,8 +349,9 @@ class ConnectorsClient:
     async def get_action_status(self, action_id: str) -> dict[str, Any] | None:
         """`None` while `action_id` is still awaiting a human decision --
         apm_connectors' state store only sets a process's status once its
-        graph reaches `execute_node` (i.e. only after approval or
-        rejection; see that repo's graph.py), so "no status yet" is what
-        "still pending" looks like over this route. Used by the poller
+        graph reaches `execute_node` (approved, rejected or failed; see
+        that repo's graph.py), and clears it whenever a new write is
+        proposed under the same id, so "no status yet" is what "still
+        pending" looks like over this route. Used by the poller
         to find out whether a case's `wait_for_approval` can resume."""
         return await self._get(f"/processes/{action_id}/status")

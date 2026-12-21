@@ -2,7 +2,7 @@ import httpx
 import pytest
 
 from apm_orchestrator.config import Settings
-from apm_orchestrator.connectors_client import ConnectorError, ConnectorsClient
+from apm_orchestrator.connectors_client import ConnectorError, ConnectorsClient, describe_unexecuted_write
 
 
 def _client_with_transport(transport: httpx.MockTransport) -> ConnectorsClient:
@@ -76,3 +76,16 @@ async def test_non_2xx_raises_connector_error():
         await client.excel_list_worksheets()
 
     await client.aclose()
+
+
+def test_describe_unexecuted_write_tells_failure_refusal_and_rejection_apart():
+    assert describe_unexecuted_write("notice", {"executed": False, "reason": "rejected"}) == (
+        "Stopped: the notice step was rejected."
+    )
+    assert describe_unexecuted_write("notice", None) == "Stopped: the notice step was rejected."
+    assert "failed when it ran (boom)" in describe_unexecuted_write(
+        "notice", {"executed": False, "reason": "failed", "error": "boom"}
+    )
+    assert "not carried out (Refused)" in describe_unexecuted_write(
+        "notice", {"executed": False, "description": "Refused"}
+    )

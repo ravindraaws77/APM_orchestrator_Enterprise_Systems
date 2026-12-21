@@ -224,3 +224,100 @@ async def test_connector_failure_is_logged_and_still_sets_stop_reason(monkeypatc
         getattr(r, "case_id", None) == "c-fail" and getattr(r, "step", None) == "detect"
         for r in caplog.records
     )
+
+
+class _OneCaseRegistry:
+    def __init__(self, case_id: str) -> None:
+        self.case_id = case_id
+
+    async def list_case_ids(self, agent: str) -> list[str]:
+        return [self.case_id]
+
+
+class _StatusClient:
+    def __init__(self, status: dict | None) -> None:
+        self.status = status
+        self.polled: list[str] = []
+
+    async def get_action_status(self, action_id: str) -> dict | None:
+        self.polled.append(action_id)
+        return self.status
+
+
+def _happy_path_handler(request: httpx.Request) -> httpx.Response:
+    path = request.url.path
+    if path == "/tools/gmail/search":
+        return httpx.Response(200, json=[{"message_id": "m1"}])
+    if path == "/tools/gmail/read":
+        return httpx.Response(200, json={"message_id": "m1", "sender": "buyer@acme.com"})
+    if path == "/tools/salesforce/query":
+        return httpx.Response(200, json=[{"record_id": "opp1", "object_type": "Opportunity", "fields": {}}])
+    if path in ("/tools/jira/search", "/tools/drive/list"):
+        return httpx.Response(200, json=[])
+    if path == "/tools/calendar/create-event":
+        return httpx.Response(
+            200,
+            json={"action_id": "c5", "summary": None, "pending_action": {"tool": "google_calendar"}, "final_result": None},
+        )
+    raise AssertionError(f"unexpected call: {path}")
+
+
+@pytest.mark.parametrize(
+    ("final_result", "expected", "not_expected"),
+    [
+        (
+            {"executed": False, "reason": "failed", "description": "Create event", "error": "503 from Google"},
+            "approved but failed when it ran (503 from Google)",
+            "rejected",
+        ),
+        (
+            {"executed": False, "description": "Refused to send to x@example.com"},
+            "approved but not carried out (Refused to send to x@example.com)",
+            "rejected",
+        ),
+        ({"executed": False, "reason": "rejected"}, "step was rejected", "approved"),
+    ],
+)
+async def test_unexecuted_write_is_summarised_by_what_actually_happened(
+    monkeypatch, final_result, expected, not_expected
+):
+    _install_fake_client(monkeypatch, _happy_path_handler)
+    graph = build_case_graph(MemorySaver())
+    config = _config("c5")
+    await graph.ainvoke({"case_id": "c5", "account_name": "Acme", "steps_completed": []}, config=config)
+
+    resumed = await graph.ainvoke(
+        Command(resume={"approved": False, "final_result": final_result}), config=config
+    )
+
+    assert resumed["done"] is True
+    assert expected in resumed["final_summary"]
+    assert not_expected not in resumed["final_summary"]
+
+
+async def test_poller_ends_a_case_whose_approved_write_failed(monkeypatch):
+    """Before apm_connectors recorded failures, a failed write left no
+    status, the poller read that as "still waiting", and the case never
+    moved again. Now the failure status resumes it to a clear stop."""
+    from apm_orchestrator.agents.order_renewal import case_graph as order_renewal_case_graph
+    from apm_orchestrator.poller import _sweep_agent
+
+    _install_fake_client(monkeypatch, _happy_path_handler)
+    checkpointer = MemorySaver()
+    await build_case_graph(checkpointer).ainvoke(
+        {"case_id": "c5", "account_name": "Acme", "steps_completed": []}, config=_config("c5")
+    )
+    client = _StatusClient(
+        {"process_id": "c5", "stage": "failed",
+         "result": {"executed": False, "reason": "failed", "description": "Create event", "error": "timeout"}}
+    )
+
+    resumed = await _sweep_agent(
+        "order_renewal", order_renewal_case_graph, _OneCaseRegistry("c5"), checkpointer, client
+    )
+
+    assert resumed == 1
+    assert client.polled == ["c5"]
+    final = await build_case_graph(checkpointer).aget_state(_config("c5"))
+    assert final.values["done"] is True
+    assert "failed when it ran (timeout)" in final.values["final_summary"]

@@ -36,7 +36,7 @@ from langgraph.graph import END, StateGraph
 from langgraph.types import Command, interrupt
 
 from apm_orchestrator.agents.customer_onboarding.policy import load_policy
-from apm_orchestrator.connectors_client import ConnectorError
+from apm_orchestrator.connectors_client import ConnectorError, describe_unexecuted_write
 from apm_orchestrator.db import CaseRegistry
 from apm_orchestrator.tools import get_client
 
@@ -390,7 +390,9 @@ def record_outcome_node(state: CaseState) -> dict[str, Any]:
     if state.get("stop_reason"):
         summary = state["stop_reason"]
     elif not (state.get("last_action_result") or {}).get("approved", True):
-        summary = f"Stopped: the {state.get('awaiting_step')} step was rejected."
+        summary = describe_unexecuted_write(
+            state.get("awaiting_step"), (state.get("last_action_result") or {}).get("final_result")
+        )
     else:
         summary = f"Onboarding workflow completed for {state['account_name']}."
 
