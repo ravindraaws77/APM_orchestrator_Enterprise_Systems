@@ -60,7 +60,7 @@ from langgraph.types import Command, interrupt
 
 from apm_orchestrator.agents.order_renewal.po_reconciliation import normalize_account_name, reconcile
 from apm_orchestrator.agents.order_renewal.policy import load_policy
-from apm_orchestrator.connectors_client import ConnectorError
+from apm_orchestrator.connectors_client import ConnectorError, describe_unexecuted_write
 from apm_orchestrator.document_extraction.client import get_extraction_client
 from apm_orchestrator.document_extraction.schema import parse_extraction
 from apm_orchestrator.db import CaseRegistry
@@ -673,7 +673,9 @@ def record_outcome_node(state: CaseState) -> dict[str, Any]:
     if state.get("stop_reason"):
         summary = state["stop_reason"]
     elif not (state.get("last_action_result") or {}).get("approved", True):
-        summary = f"Stopped: the {state.get('awaiting_step')} step was rejected."
+        summary = describe_unexecuted_write(
+            state.get("awaiting_step"), (state.get("last_action_result") or {}).get("final_result")
+        )
     elif state.get("awaiting_step") == "po_mismatch":
         summary = (
             f"PO for {state['account_name']} did not reconcile with the Opportunity -- routed to "
