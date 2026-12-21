@@ -875,6 +875,107 @@ sending it anywhere.
 
 ---
 
+## 14. The approval gate held, but the orchestrator could misread it: three bugs found by drawing it
+
+Found on 2026-12-20 while drawing an architecture deep dive of the
+approval flow, not by a failing test or a live run. Fixed the next day
+in [apm_connectors PR #45](https://github.com/ravindraaws77/APM_Connectors_Enterprise_Systems/pull/45)
+and [PR #34](https://github.com/ravindraaws77/APM_orchestrator_Enterprise_Systems/pull/34)
+here. **No write ever executed without an approval** in any of this; the
+problems were in what callers were told about a write's outcome, and in
+replaying a failed one.
+
+**Symptom:** none yet, which is the point. Tracing one write through
+both repos (case graph proposes, `wait_for_approval` interrupts, a human
+decides in apm_connectors, the poller reads `GET /processes/{id}/status`
+and resumes) raised two questions the code didn't obviously answer:
+what does the status route say for the *second* write in a case, and
+what does it say when an approved write fails?
+
+**Investigation:** short scripts against apm_connectors' own action
+graph, using its file-backed test `StateStore`, `MemorySaver` and the
+fake Gmail/Calendar clients from its test suite. No live systems.
+
+1. Propose a calendar event under `process_id="acme-case-1"`, approve it,
+   then propose an email under the same id (what `order_renewal/
+   case_graph.py` does: every propose node passes `process_id=case_id`).
+   The status route still returned the calendar event's `executed:
+   true` while the email sat pending and unsent.
+2. Approve an email whose Gmail client raises. The decision call raised,
+   and no status was ever written: the status route answered 404, which
+   `ConnectorsClient.get_action_status` (correctly, per its contract)
+   reads as "still waiting".
+3. Written while fixing 2: approve an email whose client fails once,
+   then send a second decision for the same id with `approved: false`.
+   The email was sent.
+
+**Root cause:**
+
+1. apm_connectors only sets a process's status when a write resolves,
+   and never cleared it. Its own `docs/api-contract.md` suggests reusing
+   one `process_id` across a business case. So after the first write,
+   every later write in the case showed the first one's outcome. The
+   poller would have resumed the notice email as approved within one
+   sweep, then the record update the same way, and the case would have
+   reported "Renewal workflow completed" with both writes still pending
+   in apm_connectors. Either could have been approved later, out of
+   order. `test_case_graph_mechanics.py` only ever exercises one write
+   per case, so nothing caught it.
+2. `execute_node` logged `action_failed` and re-raised before
+   `set_status`. A failed write therefore looked identical to an
+   undecided one, forever, and the case never moved again.
+3. Same line, worse consequence. A node that raises leaves the LangGraph
+   thread checkpointed *before* that node, with the earlier approval
+   still in state. Any later `Command(resume=...)`, whatever it carries,
+   re-runs `execute_node` with that old approval.
+
+On the orchestrator side, `record_outcome` called every `executed:
+false` "rejected", including a connector failure and a connector
+declining an approved write (Gmail refusing `example.com`). That blamed
+the human approver for things they didn't do.
+
+**Fix:**
+
+- apm_connectors: `propose` clears the id's status
+  (`StateStoreProtocol.clear_status`, both stores), so "no status = still
+  waiting" holds for each new write. `execute_node` records `{"executed":
+  false, "reason": "failed", "error": ...}` as the outcome and status
+  instead of re-raising, so the graph reaches `END` and can't be
+  replayed. The decision route still answers 502 to the approver.
+  Proposing under an id whose write is still waiting returns 409:
+  otherwise the paused thread moves on, and the pending decision lands
+  on the new write.
+- Here: `connectors_client.describe_unexecuted_write` tells rejected,
+  failed and declined apart, and both case graphs' `record_outcome` use
+  it. Order-Renewal keeps `process_id=case_id`, since the case-level
+  audit grouping is worth keeping and the server now handles reuse.
+- Verified with regression tests in both repos, the Postgres tests
+  against a throwaway local Postgres, `scripts/run_live_tests.py`
+  against `start_test_server.py` on the fixed branch, and a manual HTTP
+  run: two writes under one id gave a 409 while the first waited, and a
+  404 while the second waited.
+
+**Takeaway:**
+
+- **A status that's only ever written, never reset, is wrong for every
+  write after the first.** If "no row" means "pending", whatever starts
+  a new pending thing must remove the old row. Any id a caller is
+  allowed to reuse needs a test with two writes under it, not one.
+- **In a LangGraph node that performs a side effect, a raise is not a
+  clean failure.** It leaves the thread resumable at that node with its
+  inputs intact, so the next resume repeats the side effect. Record the
+  failure as the node's result and let the graph finish.
+- **"Not executed" isn't one outcome.** Rejected, failed and declined
+  need different words in front of a human, or the approver gets blamed
+  for an outage.
+- **Drawing the flow end to end found what unit tests didn't.** Each
+  repo's tests covered its own half. The bugs sat in the hand-off
+  between them: one repo's reasonable reading of the other's contract.
+  When a diagram raises "what does the caller see here?", write the
+  five-line script that answers it.
+
+---
+
 ## Reference
 
 - Runbook (execution guide, same test session): *Acme Renewal Runbook*
@@ -889,6 +990,9 @@ sending it anywhere.
   sessions that are now permanently guarded in code specifically
   because they were this same kind of live-verified, easy-to-repeat
   mistake.
+- [apm_connectors PR #45](https://github.com/ravindraaws77/APM_Connectors_Enterprise_Systems/pull/45)
+  and [PR #34](https://github.com/ravindraaws77/APM_orchestrator_Enterprise_Systems/pull/34)
+  — the §14 approval-status fixes.
 - `CUSTOMER_ONBOARDING_CONTRACT.md` — §7 above is this agent's own
   design-time catch of the same account-matching mistake, made before
   any code shipped rather than after a live run caught it.
